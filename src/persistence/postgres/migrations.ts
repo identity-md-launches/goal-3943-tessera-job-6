@@ -236,28 +236,27 @@ CREATE TABLE tessera_intake_sealed (
 CREATE INDEX tessera_intake_due ON tessera_intake_sealed (release_ms, seal_id) WHERE canonical IS NOT NULL;
 `,
   }),
+]);
+
+/**
+ * Private evidence of admission decisions: one row per decision that recorded any,
+ * naming the withheld Findings it weighed. A track of its own, applied by the first
+ * decision that records evidence, so an intake alone never creates or lists it.
+ */
+export const ADMISSION_PRIVATE_MIGRATIONS: readonly Migration[] = Object.freeze([
   Object.freeze({
-    version: 2,
-    name: "admission-private-finding-facts",
-    sql: `ALTER TABLE tessera_intake_sealed
-  ADD COLUMN operation_ref text,
-  ADD COLUMN finding_id text,
-  ADD COLUMN manifest_id text,
-  ADD COLUMN manifest_revision_id text,
-  ADD COLUMN incomplete_coverage boolean,
-  ADD COLUMN security boolean;
-CREATE INDEX tessera_intake_admission_findings_operation ON tessera_intake_sealed (operation_ref)
-WHERE finding_id IS NOT NULL;
+    version: 1,
+    name: "admission-private-evidence",
+    sql: `CREATE TABLE tessera_admission_evidence (
+  decision_revision_id text PRIMARY KEY,
+  canonical text NOT NULL
+);
 `,
   }),
 ]);
 
-const PRIVATE_HISTORY_EXISTS = "SELECT to_regclass('tessera_private_migrations') IS NOT NULL AS present";
-const CREATE_PRIVATE_HISTORY = `CREATE TABLE tessera_private_migrations (
-  version integer PRIMARY KEY,
-  name text NOT NULL,
-  sha256 text NOT NULL
-)`;
+/** The history tables of the private tracks. Constants: the name is written into SQL. */
+export type PrivateHistory = "tessera_private_migrations" | "tessera_admission_private_migrations";
 
 /**
  * Checks the recorded private migrations against the code. `present` says whether the
@@ -265,11 +264,13 @@ const CREATE_PRIVATE_HISTORY = `CREATE TABLE tessera_private_migrations (
  */
 export async function privateSchemaState(
   session: Session, migrations: readonly Migration[] = PRIVATE_MIGRATIONS,
+  history: PrivateHistory = "tessera_private_migrations",
 ): Promise<{ present: boolean; pending: Migration | undefined }> {
-  const [table] = await session.query<{ present: boolean }>(PRIVATE_HISTORY_EXISTS);
+  const [table] = await session.query<{ present: boolean }>(
+    `SELECT to_regclass('${history}') IS NOT NULL AS present`);
   if (!table.present) return { present: false, pending: migrations[0] };
   const applied = await session.query<{ version: number; name: string; sha256: string }>(
-    "SELECT version, name, sha256 FROM tessera_private_migrations ORDER BY version");
+    `SELECT version, name, sha256 FROM ${history} ORDER BY version`);
   applied.forEach((row, index) => {
     const known = migrations[index];
     if (known === undefined) throw integrity("the private schema is newer than this code");
@@ -288,13 +289,18 @@ export async function privateSchemaState(
  */
 export async function applyPrivateSchema(
   session: Session, migrations: readonly Migration[] = PRIVATE_MIGRATIONS,
+  history: PrivateHistory = "tessera_private_migrations",
 ): Promise<void> {
   for (;;) {
-    const { present, pending } = await privateSchemaState(session, migrations);
+    const { present, pending } = await privateSchemaState(session, migrations, history);
     if (pending === undefined) return;
-    if (!present) await session.query(CREATE_PRIVATE_HISTORY);
+    if (!present) await session.query(`CREATE TABLE ${history} (
+  version integer PRIMARY KEY,
+  name text NOT NULL,
+  sha256 text NOT NULL
+)`);
     for (const statement of statementsOf(pending.sql)) await session.query(statement);
-    await session.query("INSERT INTO tessera_private_migrations (version, name, sha256) VALUES ($1, $2, $3)",
+    await session.query(`INSERT INTO ${history} (version, name, sha256) VALUES ($1, $2, $3)`,
       [pending.version, pending.name, sha256Hex(pending.sql)]);
   }
 }

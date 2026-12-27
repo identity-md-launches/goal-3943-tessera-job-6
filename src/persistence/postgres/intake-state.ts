@@ -9,7 +9,8 @@
  */
 import type { Migration } from "../contracts.js";
 import { PersistenceError } from "../contracts.js";
-import { bindIntakeState, type AdmissionFindingFact, type IntakeBackend, type IntakeRows } from "../intake-state.js";
+import { bindIntakeState, type IntakeBackend, type IntakeRows } from "../intake-state.js";
+import { createPostgresAdmissionEvidence } from "./admission-private.js";
 import { applyPrivateSchema, PRIVATE_MIGRATIONS, privateSchemaState } from "./migrations.js";
 import { integrity, type Session } from "./sql.js";
 
@@ -53,28 +54,20 @@ WHERE kind = $1 AND operation_ref = $2 ORDER BY path_key COLLATE "C" LIMIT $3`, 
     async clearFiles(operationRef) {
       await session.query("DELETE FROM tessera_intake_files WHERE operation_ref = $1", [operationRef]);
     },
+    async heldSeals(prefix) {
+      return (await session.query<{ seal_id: string }>(`SELECT seal_id FROM tessera_intake_sealed
+WHERE canonical IS NOT NULL AND starts_with(canonical, $1) ORDER BY seal_id COLLATE "C"`, [prefix])).map((row) => row.seal_id);
+    },
+    async sealTexts(sealIds) {
+      return (await session.query<{ seal_id: string; digest: string; canonical: string }>(`SELECT seal_id, digest, canonical
+FROM tessera_intake_sealed WHERE canonical IS NOT NULL
+AND seal_id IN (SELECT value FROM json_array_elements_text($1::text::json))`, [JSON.stringify(sealIds)]))
+        .map((row) => ({ sealId: row.seal_id, digest: row.digest, text: row.canonical }));
+    },
     sealDigest: (sealId) => one(session, "SELECT digest AS value FROM tessera_intake_sealed WHERE seal_id = $1", [sealId]),
     async putSeal(sealId, releaseMs, digest, text) {
       await session.query("INSERT INTO tessera_intake_sealed (seal_id, release_ms, digest, canonical) VALUES ($1, $2, $3, $4)",
         [sealId, releaseMs, digest, text]);
-    },
-    async putAdmissionFinding(fact) {
-      await session.query(`UPDATE tessera_intake_sealed SET operation_ref = $2, finding_id = $3, manifest_id = $4,
-manifest_revision_id = $5, incomplete_coverage = $6, security = $7 WHERE seal_id = $1`,
-      [fact.sealId, fact.operationRef, fact.findingId, fact.manifestId, fact.manifestRevisionId, fact.incompleteCoverage, fact.security]);
-    },
-    async admissionFindings(operationRef) {
-      const found = await session.query<Record<keyof AdmissionFindingFact, unknown>>(`SELECT operation_ref AS "operationRef", seal_id AS "sealId", finding_id AS "findingId",
-manifest_id AS "manifestId", manifest_revision_id AS "manifestRevisionId", incomplete_coverage AS "incompleteCoverage", security
-FROM tessera_intake_sealed WHERE operation_ref = $1 AND finding_id IS NOT NULL ORDER BY seal_id COLLATE "C"`, [operationRef]);
-      return found.map(row => {
-        if (typeof row.operationRef !== "string" || typeof row.sealId !== "string" || typeof row.findingId !== "string" ||
-            typeof row.manifestId !== "string" || typeof row.manifestRevisionId !== "string" ||
-            typeof row.incompleteCoverage !== "boolean" || typeof row.security !== "boolean") {
-          throw integrity("stored intake state is not readable");
-        }
-        return row as AdmissionFindingFact;
-      });
     },
     // The writer lock is held, so nothing changes between the two statements.
     async takeDue(nowMs, limit, sealId) {
@@ -101,10 +94,10 @@ const ABSENT: IntakeRows = {
   countFiles: async () => 0,
   listFiles: async () => [],
   clearFiles: async () => { throw refused(); },
+  heldSeals: async () => [],
+  sealTexts: async () => [],
   sealDigest: async () => { throw refused(); },
   putSeal: async () => { throw refused(); },
-  putAdmissionFinding: async () => { throw refused(); },
-  admissionFindings: async () => [],
   takeDue: async () => { throw refused(); },
 };
 
@@ -124,6 +117,7 @@ export function createPostgresIntakeState(
 ): PostgresIntakeState {
   /** A committed transaction was seen with every private migration applied; tables are never dropped. */
   let ready = false;
+  const admission = createPostgresAdmissionEvidence(migrate);
   return {
     bind(handle, run, writable) {
       let rows: IntakeRows | undefined;
@@ -150,6 +144,7 @@ export function createPostgresIntakeState(
       const backend: IntakeBackend = {
         writable,
         exec: (fn) => run(async (session) => fn(rows ??= await prepare(session))),
+        admission: admission.bind(run),
       };
       return bindIntakeState(handle, backend);
     },

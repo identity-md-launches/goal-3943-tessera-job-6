@@ -14,6 +14,10 @@
  * only `sealIntakeFinding` and `consumeDueIntakeFindings`, and both need a
  * writer transaction. Errors never carry stored content.
  *
+ * Admission's private helpers are reached as `claimIntake.admission`. They derive
+ * citations from the seals still held, never return a payload, and keep the
+ * withheld citations of one decision beside it. See admission-private.ts.
+ *
  * Leases (ownership of a long-running claim) are reached as `claimIntake.lease`,
  * not as separate exports, so the module's export surface stays as it was. See
  * the "Leases" section for the calls a facade must make and await.
@@ -112,11 +116,13 @@ export interface IntakeRows {
   /** Ordered by pathKey. */
   listFiles(kind: IntakeFileKind, operationRef: string, limit: number): Promise<string[]>;
   clearFiles(operationRef: string): Promise<void>;
+  /** Ids of the seals still held whose canonical text starts with `prefix`, in id order. */
+  heldSeals(prefix: string): Promise<string[]>;
+  /** Held seals by id, in any order. Only this module reads the texts, and only to derive citations. */
+  sealTexts(sealIds: readonly string[]): Promise<{ readonly sealId: string; readonly digest: string; readonly text: string }[]>;
   /** The content digest of a seal, sealed or already consumed. Never its payload. */
   sealDigest(sealId: string): Promise<string | null>;
   putSeal(sealId: string, releaseMs: number, digest: string, text: string): Promise<void>;
-  putAdmissionFinding(fact: AdmissionFindingFact): Promise<void>;
-  admissionFindings(operationRef: string): Promise<AdmissionFindingFact[]>;
   /**
    * Removes and returns the payload texts of seals with releaseMs <= nowMs, ordered by
    * (releaseMs, sealId), at most `limit`, only `sealId` when given. The digest stays.
@@ -124,15 +130,10 @@ export interface IntakeRows {
   takeDue(nowMs: number, limit: number, sealId: string | null): Promise<string[]>;
 }
 
-/** Internal payload-free summary of one sealed Finding. */
-export interface AdmissionFindingFact {
-  readonly operationRef: string;
-  readonly sealId: string;
-  readonly findingId: string;
-  readonly manifestId: string;
-  readonly manifestRevisionId: string;
-  readonly incompleteCoverage: boolean;
-  readonly security: boolean;
+/** Private evidence rows of admission decisions, keyed by decision revision. Written once. */
+export interface AdmissionEvidenceRows {
+  evidence(decisionRevisionId: string): Promise<string | null>;
+  putEvidence(decisionRevisionId: string, text: string): Promise<void>;
 }
 
 export interface IntakeBackend {
@@ -140,26 +141,32 @@ export interface IntakeBackend {
   readonly writable: boolean;
   /** Runs fn inside the handle's transaction; throws once that transaction has ended. */
   exec<T>(fn: (rows: IntakeRows) => Promise<T>): Promise<T>;
+  /** As exec, for admission evidence. Storage for it is made only when `write` is true. */
+  admission<T>(write: boolean, fn: (rows: AdmissionEvidenceRows) => Promise<T>): Promise<T>;
 }
 
 interface Binding {
   readonly backend: IntakeBackend;
   /** Calls made on one handle at the same time run one after another. */
   tail: Promise<unknown>;
+  /** Unfinished all-or-nothing calls, and the first of them that failed. */
+  readonly required: Set<Promise<unknown>>;
+  failure?: { readonly error: unknown };
 }
 
 const bindings = new WeakMap<object, Binding>();
 
 /** Called by a store for every handle it creates. Returns the handle. */
 export function bindIntakeState<H extends object>(handle: H, backend: IntakeBackend): H {
-  bindings.set(handle, { backend, tail: Promise.resolve() });
+  bindings.set(handle, { backend, tail: Promise.resolve(), required: new Set() });
   return handle;
 }
 
 /**
  * Resolves when every helper call made on the handle so far has finished, whether or
  * not its caller waited for it. A store awaits this before it commits, so a helper is
- * never cut in half by the end of its transaction. Never rejects.
+ * never cut in half by the end of its transaction. Rejects only when private decision
+ * evidence could not be written: a caller that swallowed that error must not commit.
  */
 export async function intakeCallsSettled(handle: object): Promise<void> {
   const bound = bindings.get(handle);
@@ -167,8 +174,19 @@ export async function intakeCallsSettled(handle: object): Promise<void> {
   let tail: Promise<unknown>;
   do {
     tail = bound.tail;
-    await tail;
-  } while (tail !== bound.tail);
+    await Promise.all([tail, ...bound.required]);
+  } while (tail !== bound.tail || bound.required.size > 0);
+  if (bound.failure !== undefined) throw bound.failure.error;
+}
+
+/** Runs fn so that its failure, even one the caller ignores, fails the whole transaction. */
+function required<T>(tx: object, fn: () => Promise<T>): Promise<T> {
+  const bound = binding(tx);
+  const result = fn();
+  const settled: Promise<unknown> = result.then(() => undefined, (error: unknown) => { bound.failure ??= { error }; })
+    .finally(() => bound.required.delete(settled));
+  bound.required.add(settled);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,9 +274,13 @@ function binding(tx: unknown): Binding {
 
 /** Runs one whole helper as a unit on its handle. */
 function on<T>(tx: unknown, write: boolean, fn: (rows: IntakeRows) => Promise<T>): Promise<T> {
+  return queue(tx, write, (backend) => backend.exec(fn));
+}
+
+function queue<T>(tx: unknown, write: boolean, fn: (backend: IntakeBackend) => Promise<T>): Promise<T> {
   const bound = binding(tx);
   if (write && !bound.backend.writable) throw invalid("intake state can only be changed or unsealed in a writer transaction");
-  const result = bound.tail.then(() => bound.backend.exec(fn));
+  const result = bound.tail.then(() => fn(bound.backend));
   bound.tail = result.catch(() => undefined);
   return result;
 }
@@ -548,7 +570,7 @@ export async function sealIntakeFinding(tx: object, input: {
   const row: SealedIntakeFinding = {
     sealId, operationRef, payload, sealedAt: given.sealedAt as string, releaseAt: given.releaseAt as string,
   };
-  const digest = sha256Hex(canonicalize({ operationRef, payload, releaseAt: row.releaseAt }));
+  const digest = contentDigest(row);
   const text = canonicalize(row);
   return on(tx, true, async (rows) => {
     const claimText = await rows.claim(operationRef);
@@ -563,85 +585,16 @@ export async function sealIntakeFinding(tx: object, input: {
     const stored = await rows.sealDigest(sealId);
     if (stored !== null) {
       if (stored !== digest) throw conflict("Seal id belongs to different content");
-      // A replay also upgrades a pre-migration seal's private gate facts. It
-      // neither changes the seal nor restores/consumes its payload.
-      const fact = privateFindingFact(row);
-      if (fact !== null) await rows.putAdmissionFinding(fact);
       return "existing" as const;
     }
     await rows.putSeal(sealId, releaseMs, digest, text);
-    const fact = privateFindingFact(row);
-    if (fact !== null) await rows.putAdmissionFinding(fact);
     if (claim !== null) await observe(rows, claim, ms);
     return "sealed" as const;
   });
 }
 
-/**
- * Call inside the writer transaction that will append an admission decision,
- * after readParts verified the exact ordered pins. Returns only gate facts and
- * withheld Finding identities; it never returns a payload or a payload reader.
- */
-async function inspectAdmissionPrivateFindings(tx: object, input: {
-  readonly operationRef: string;
-  readonly manifestPins: readonly { readonly manifestId: string; readonly manifestRevisionId: string }[];
-}): Promise<{ readonly incompleteCoverage: boolean; readonly withheldSecurityFindingIds: readonly string[] }> {
-  const given = fields(input, ["operationRef", "manifestPins"]);
-  const operationRef = token(given.operationRef, "operation reference");
-  if (!Array.isArray(given.manifestPins) || given.manifestPins.length < 1 || given.manifestPins.length > 100_000) {
-    throw invalid("Invalid manifest pins");
-  }
-  const pins = new Map<string, string>();
-  for (const pin of given.manifestPins) {
-    if (pin === null || typeof pin !== "object" || typeof pin.manifestId !== "string" ||
-        typeof pin.manifestRevisionId !== "string" || pins.has(pin.manifestId)) throw invalid("Invalid manifest pins");
-    pins.set(pin.manifestId, pin.manifestRevisionId);
-  }
-  return on(tx, true, async rows => {
-    const facts = await rows.admissionFindings(operationRef);
-    let incompleteCoverage = false;
-    const withheldSecurityFindingIds: string[] = [];
-    for (const fact of facts) {
-      if (fact.operationRef !== operationRef || pins.get(fact.manifestId) !== fact.manifestRevisionId ||
-          typeof fact.sealId !== "string" || typeof fact.findingId !== "string" || typeof fact.incompleteCoverage !== "boolean" || typeof fact.security !== "boolean") {
-        throw integrity("stored intake state is not readable");
-      }
-      incompleteCoverage ||= fact.incompleteCoverage;
-      if (fact.security) withheldSecurityFindingIds.push(fact.findingId);
-    }
-    withheldSecurityFindingIds.sort();
-    return Object.freeze({ incompleteCoverage, withheldSecurityFindingIds: Object.freeze(withheldSecurityFindingIds) });
-  });
-}
-
-function privateFindingFact(row: SealedIntakeFinding): AdmissionFindingFact | null {
-  const payload = row.payload as unknown as Record<string, unknown>;
-  if (payload.recordType !== "finding" || payload.schemaVersion !== "1" || typeof payload.findingId !== "string" ||
-      typeof payload.manifest !== "object" || payload.manifest === null || typeof payload.finding !== "object" || payload.finding === null) return null;
-  const manifest = payload.manifest as Record<string, unknown>;
-  const finding = payload.finding as Record<string, unknown>;
-  if (typeof manifest.manifestId !== "string" || typeof manifest.manifestRevisionId !== "string" || finding.recordType !== "finding") {
-    throw integrity("stored intake state is not readable");
-  }
-  const limitations = finding.limitations;
-  const result = finding.result;
-  let security = false;
-  if (result !== null && typeof result === "object" && !Array.isArray(result) && (result as Record<string, unknown>).kind === "assessment") {
-    const conclusion = (result as Record<string, unknown>).conclusion;
-    if (typeof conclusion === "string") {
-      try {
-        const observation: unknown = JSON.parse(conclusion.replace(/^Scanner reported /, ""));
-        security = observation !== null && typeof observation === "object" &&
-          typeof (observation as Record<string, unknown>).kind === "string" &&
-          /^security(?:[-_:]|$)/i.test((observation as Record<string, unknown>).kind as string);
-      } catch { /* Other assessment text is not a security classifier. */ }
-    }
-  }
-  return Object.freeze({ operationRef: row.operationRef, sealId: row.sealId, findingId: payload.findingId, manifestId: manifest.manifestId,
-    manifestRevisionId: manifest.manifestRevisionId,
-    incompleteCoverage: Array.isArray(limitations) && limitations.includes("Inspection was incomplete. Other observations may be missing."),
-    security });
-}
+const contentDigest = ({ operationRef, payload, releaseAt }: SealedIntakeFinding): string =>
+  sha256Hex(canonicalize({ operationRef, payload, releaseAt }));
 
 /**
  * Takes sealed payloads out of the sealed area: only those whose release time is at
@@ -669,6 +622,125 @@ export async function consumeDueIntakeFindings(tx: object, input: {
     return due;
   });
 }
+
+// ---------------------------------------------------------------------------
+// Admission: citations of withheld Findings
+// ---------------------------------------------------------------------------
+
+/**
+ * A withheld Finding as a private decision cites it: identities, never content.
+ * "incomplete-coverage" is a scanner summary that some of the package was not
+ * inspected. Every other Finding is "security": scanner kinds are open-ended, so an
+ * unfamiliar one is kept and cited rather than judged irrelevant here.
+ */
+export interface WithheldFinding {
+  readonly findingId: string;
+  readonly findingRevisionId: string;
+  readonly manifestId: string;
+  readonly manifestRevisionId: string;
+  readonly concern: "security" | "incomplete-coverage";
+  /** True for a summary, and for an observation of a file whose inspection was incomplete. */
+  readonly incomplete: boolean;
+}
+
+/** The helpers attached to claimIntake as `claimIntake.admission`. Writer transactions only. */
+export interface IntakeAdmissionApi {
+  /** Citations of the Findings of one intake that are still sealed, ordered by Finding id. */
+  withheld(tx: object, operationRef: string): Promise<readonly WithheldFinding[]>;
+  /** Stored private evidence of a decision revision, or null. */
+  evidence(tx: object, decisionRevisionId: string): Promise<JsonValue | null>;
+  /** Stores private evidence once. The same value again changes nothing; another value is refused. */
+  putEvidence(tx: object, decisionRevisionId: string, value: JsonValue): Promise<void>;
+  /** Runs fn so that its failure, even one the caller ignores, fails the whole transaction. */
+  required<T>(tx: object, fn: () => Promise<T>): Promise<T>;
+}
+
+const INCOMPLETE = "Inspection was incomplete. Other observations may be missing.";
+/** A sealed payload can be large, so few are held in memory at once. */
+const SEAL_BATCH = 32;
+
+function isObservation(conclusion: string): boolean {
+  const reported = "Scanner reported ";
+  if (!conclusion.startsWith(reported)) return false;
+  try {
+    const fact = JSON.parse(conclusion.slice(reported.length)) as { kind?: unknown } | null;
+    return typeof fact?.kind === "string";
+  } catch {
+    return false;
+  }
+}
+
+const URN = /^urn:tessera:(finding|manifest|revision):[a-f0-9-]{36}$/;
+const urn = (value: unknown, kind: string): value is string => typeof value === "string" && URN.exec(value)?.[1] === kind;
+
+/** Reads just the members a citation needs. The full record was validated before it was sealed. */
+function citationOf(payload: JsonValue): WithheldFinding {
+  const { recordType, findingId, revisionId, manifest, finding } = (payload ?? {}) as unknown as Partial<FindingRecord>;
+  const conclusion = finding?.result?.kind === "assessment" ? finding.result.conclusion : undefined;
+  // An unreadable payload may be a security Finding. Refuse, never leave it out.
+  if (recordType !== "finding" || !urn(findingId, "finding") || !urn(revisionId, "revision")
+    || !urn(manifest?.manifestId, "manifest") || !urn(manifest.manifestRevisionId, "revision")
+    || !Array.isArray(finding?.limitations) || finding.findingId !== findingId) {
+    throw integrity("stored intake state is not readable");
+  }
+  const incomplete = finding.limitations.includes(INCOMPLETE);
+  const summary = incomplete && typeof conclusion === "string" && !isObservation(conclusion);
+  return Object.freeze({
+    findingId, findingRevisionId: revisionId, manifestId: manifest.manifestId, manifestRevisionId: manifest.manifestRevisionId,
+    concern: summary ? "incomplete-coverage" : "security", incomplete,
+  });
+}
+
+async function withheldFindings(tx: object, operationRef: string): Promise<readonly WithheldFinding[]> {
+  const ref = token(operationRef, "operation reference");
+  // Canonical JSON orders members by name, so every seal of the operation starts with this text.
+  const prefix = canonicalize({ operationRef: ref }).slice(0, -1) + ",";
+  return on(tx, true, async (rows) => {
+    const ids = await rows.heldSeals(prefix);
+    const found = new Map<string, WithheldFinding>();
+    for (let i = 0; i < ids.length; i += SEAL_BATCH) {
+      const batch = ids.slice(i, i + SEAL_BATCH);
+      const texts = new Map((await rows.sealTexts(batch)).map((row) => [row.sealId, row]));
+      for (const sealId of batch) {
+        const stored = texts.get(sealId);
+        if (stored === undefined) throw integrity("stored intake state is not readable");
+        const seal = parse<SealedIntakeFinding>(stored.text);
+        if (seal.sealId !== sealId || seal.operationRef !== ref || contentDigest(seal) !== stored.digest) {
+          throw integrity("stored intake state is not readable");
+        }
+        const citation = citationOf(seal.payload);
+        const other = found.get(citation.findingId);
+        if (other !== undefined && canonicalize(other) !== canonicalize(citation)) throw integrity("stored intake state is not readable");
+        found.set(citation.findingId, citation);
+      }
+    }
+    return Object.freeze([...found.values()].sort((a, b) => ascending(a.findingId, b.findingId)));
+  });
+}
+
+const admissionApi: IntakeAdmissionApi = Object.freeze({
+  required,
+  withheld: withheldFindings,
+  async evidence(tx: object, decisionRevisionId: string) {
+    const key = token(decisionRevisionId, "decision revision");
+    return queue(tx, true, (backend) => backend.admission(false, async (rows) => {
+      const text = await rows.evidence(key);
+      return text === null ? null : parse<{ [name: string]: JsonValue }>(text);
+    }));
+  },
+  async putEvidence(tx: object, decisionRevisionId: string, value: JsonValue) {
+    const key = token(decisionRevisionId, "decision revision");
+    const text = canonicalize(value);
+    await queue(tx, true, (backend) => backend.admission(true, async (rows) => {
+      const stored = await rows.evidence(key);
+      if (stored === null) await rows.putEvidence(key, text);
+      else if (stored !== text) throw conflict("Private evidence is already recorded for this decision");
+    }));
+  },
+});
+
+// Attached rather than exported, like the leases below.
+claimIntake.admission = admissionApi;
 
 // ---------------------------------------------------------------------------
 // Leases
@@ -766,8 +838,6 @@ export interface IntakeLeaseCheckpointInput extends IntakeLeaseHolderInput {
 
 /** The helpers attached to claimIntake as `claimIntake.lease`. */
 export interface IntakeLeaseApi {
-  /** Private admission gate; exposes only safe facts, never Finding payloads. */
-  inspectPrivate(tx: object, input: { readonly operationRef: string; readonly manifestPins: readonly { readonly manifestId: string; readonly manifestRevisionId: string }[] }): Promise<{ readonly incompleteCoverage: boolean; readonly withheldSecurityFindingIds: readonly string[] }>;
   readonly limits: IntakeLeaseLimits;
   acquire(tx: object, input: IntakeLeaseAcquireInput): Promise<IntakeLeaseAcquisition>;
   renew(tx: object, input: IntakeLeaseRenewInput): Promise<IntakeLeaseGrant>;
@@ -966,7 +1036,6 @@ async function saveLeasedCheckpoint(tx: object, input: IntakeLeaseCheckpointInpu
 
 const leaseApi: IntakeLeaseApi = Object.freeze({
   limits: LEASE_LIMITS,
-  inspectPrivate: inspectAdmissionPrivateFindings,
   acquire: acquireLease,
   renew: renewLease,
   assert: assertLease,
@@ -996,17 +1065,18 @@ export interface MemoryIntakeState {
   /** kind, U+0000, operationRef to (pathKey to text). */
   readonly files: Map<string, { size: number; buckets: Map<string, Map<string, string>> }>;
   readonly seals: Map<string, MemorySeal>;
-  readonly admissionFacts: Map<string, AdmissionFindingFact>;
+  /** Decision revision to private evidence text. */
+  readonly evidence: Map<string, string>;
 }
 
-export const emptyMemoryIntakeState = (): MemoryIntakeState => ({ claims: new Map(), files: new Map(), seals: new Map(), admissionFacts: new Map() });
+export const emptyMemoryIntakeState = (): MemoryIntakeState => ({ claims: new Map(), files: new Map(), seals: new Map(), evidence: new Map() });
 
 /** The staged copy a transaction writes to. Values are immutable strings and frozen entries. */
 export const copyMemoryIntakeState = (state: MemoryIntakeState): MemoryIntakeState => ({
   claims: new Map(state.claims),
   files: new Map(state.files),
   seals: new Map(state.seals),
-  admissionFacts: new Map(state.admissionFacts),
+  evidence: new Map(state.evidence),
 });
 
 const fileGroup = (kind: IntakeFileKind, operationRef: string): string => `${kind}\0${operationRef}`;
@@ -1063,17 +1133,21 @@ export function memoryIntakeBackend(read: () => MemoryIntakeState, write?: () =>
       files.delete(fileGroup("progress", operationRef));
       files.delete(fileGroup("checkpoint", operationRef));
     },
+    async heldSeals(prefix) {
+      return [...read().seals].filter(([, seal]) => seal.text?.startsWith(prefix)).map(([sealId]) => sealId).sort(ascending);
+    },
+    async sealTexts(sealIds) {
+      const { seals } = read();
+      return sealIds.flatMap((sealId) => {
+        const seal = seals.get(sealId);
+        return seal?.text == null ? [] : [{ sealId, digest: seal.digest, text: seal.text }];
+      });
+    },
     async sealDigest(sealId) {
       return read().seals.get(sealId)?.digest ?? null;
     },
     async putSeal(sealId, releaseMs, digest, text) {
       staged().seals.set(sealId, Object.freeze({ releaseMs, digest, text }));
-    },
-    async putAdmissionFinding(fact) {
-      staged().admissionFacts.set(fact.sealId, Object.freeze({ ...fact }));
-    },
-    async admissionFindings(operationRef) {
-      return [...read().admissionFacts.values()].filter(fact => fact.operationRef === operationRef);
     },
     async takeDue(nowMs, limit, sealId) {
       const { seals } = staged();
@@ -1089,11 +1163,23 @@ export function memoryIntakeBackend(read: () => MemoryIntakeState, write?: () =>
       });
     },
   };
+  const evidence: AdmissionEvidenceRows = {
+    async evidence(decisionRevisionId) {
+      return read().evidence.get(decisionRevisionId) ?? null;
+    },
+    async putEvidence(decisionRevisionId, text) {
+      staged().evidence.set(decisionRevisionId, text);
+    },
+  };
   return {
     writable: write !== undefined,
     async exec(fn) {
       read();
       return fn(rows);
+    },
+    async admission(_write, fn) {
+      read();
+      return fn(evidence);
     },
   };
 }
