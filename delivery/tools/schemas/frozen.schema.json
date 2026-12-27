@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FROZEN.json: identity of the frozen release commit and its artifacts",
+  "type": "object",
+  "required": ["commit", "parent", "tree", "artifacts"],
+  "properties": {
+    "commit": { "$ref": "#/$defs/gitId" },
+    "parent": {
+      "description": "The one parent: the base commit.",
+      "const": "041155b02966ef9fd45548c729a893211d680340"
+    },
+    "tree": { "description": "Tree of `commit`.", "$ref": "#/$defs/gitId" },
+    "artifacts": {
+      "description": "Exactly one *.bundle and one *.patch; other files may be listed, but not FROZEN.json or SHA256SUMS.",
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["path", "size", "sha256"],
+        "properties": {
+          "path": {
+            "description": "Relative to the directory holding FROZEN.json, with / separators.",
+            "type": "string",
+            "minLength": 1
+          },
+          "size": { "description": "Bytes.", "type": "integer", "minimum": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "gitId": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+  }
+}

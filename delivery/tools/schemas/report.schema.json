@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Release evidence report",
+  "description": "Records what was run and what it printed. A valid report is well formed, not proof that anything passed.",
+  "type": "object",
+  "required": ["kind", "evidence"],
+  "properties": {
+    "kind": {
+      "enum": ["integration", "repair", "offline", "pg16", "pg17", "pg18", "review", "report"]
+    },
+    "evidence": { "$ref": "#/$defs/evidence" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "enum": ["integration", "repair"] } } },
+      "then": { "properties": { "evidence": { "$ref": "#/$defs/preFreezeIdentity" } } },
+      "else": { "properties": { "evidence": { "$ref": "#/$defs/frozenIdentity" } } }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "review" } } },
+      "then": {
+        "required": ["independent", "nonAuthorship", "findings"],
+        "properties": {
+          "independent": {
+            "description": "false is valid: it records an ineligible review honestly.",
+            "type": "boolean"
+          },
+          "nonAuthorship": {
+            "description": "Statement of whether the reviewer wrote any of the reviewed commit, and what.",
+            "$ref": "#/$defs/text"
+          },
+          "findings": { "type": "array", "items": { "$ref": "#/$defs/finding" } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "report" } } },
+      "then": {
+        "required": ["ready", "gaps"],
+        "properties": {
+          "ready": { "type": "boolean" },
+          "gaps": { "type": "array", "items": { "$ref": "#/$defs/text" } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "gitId": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "count": { "description": "null only when status is not-run.", "type": ["integer", "null"], "minimum": 0 },
+    "preFreezeIdentity": {
+      "required": ["productTree"],
+      "properties": {
+        "productTree": {
+          "description": "Git tree of the base plus the product overlay, without delivery/ or artifacts/.",
+          "$ref": "#/$defs/gitId"
+        }
+      },
+      "not": { "anyOf": [{ "required": ["commit"] }, { "required": ["tree"] }] }
+    },
+    "frozenIdentity": {
+      "required": ["commit", "tree"],
+      "properties": {
+        "commit": { "$ref": "#/$defs/gitId" },
+        "tree": { "$ref": "#/$defs/gitId" }
+      },
+      "not": { "required": ["productTree"] }
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["status", "commands", "totals", "passes", "failures", "skips", "errors", "limits"],
+      "properties": {
+        "status": {
+          "description": "Outcome of the commands run for this report. Not a review verdict.",
+          "enum": ["pass", "fail", "not-run"]
+        },
+        "commands": { "type": "array", "items": { "$ref": "#/$defs/command" } },
+        "totals": { "$ref": "#/$defs/count" },
+        "passes": { "$ref": "#/$defs/count" },
+        "failures": { "description": "Include cancelled tests.", "$ref": "#/$defs/count" },
+        "skips": { "description": "Include todo tests.", "$ref": "#/$defs/count" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+        "limits": {
+          "description": "What this evidence does not cover.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/text" }
+        }
+      }
+    },
+    "command": {
+      "type": "object",
+      "required": ["command", "exitCode"],
+      "properties": {
+        "command": { "$ref": "#/$defs/text" },
+        "exitCode": { "description": "null when killed or never finished.", "type": ["integer", "null"] },
+        "note": {
+          "description": "Required to keep status pass when exitCode is not 0.",
+          "$ref": "#/$defs/text"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": ["severity", "locations", "impact", "reproduction"],
+      "properties": {
+        "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+        "locations": {
+          "description": "path:line, or a path.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/text" }
+        },
+        "impact": { "$ref": "#/$defs/text" },
+        "reproduction": {
+          "description": "Steps or command, or a plain statement that it was not reproduced.",
+          "$ref": "#/$defs/text"
+        }
+      }
+    }
+  }
+}
